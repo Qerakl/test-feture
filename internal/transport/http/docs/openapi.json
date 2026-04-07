@@ -2,8 +2,8 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Task Service API",
-    "version": "1.0.0",
-    "description": "CRUD API for tasks built with clean architecture."
+    "version": "1.1.0",
+    "description": "Task tracker API with optional recurrence: daily (every n days), monthly (day 1–30), specific dates, even/odd calendar days (UTC)."
   },
   "servers": [
     {
@@ -14,6 +14,10 @@
     {
       "name": "Tasks",
       "description": "Operations with tasks"
+    },
+    {
+      "name": "Recurrence",
+      "description": "Recurrence rules and materialization"
     }
   ],
   "paths": {
@@ -37,7 +41,8 @@
       },
       "post": {
         "tags": ["Tasks"],
-        "summary": "Create task",
+        "summary": "Create task (optionally with recurrence)",
+        "description": "Without `recurrence`, response body is a single Task. With `recurrence`, response is `{ recurrence_rule_id, tasks[] }` and many task rows are created for the default horizon (see README).",
         "requestBody": {
           "required": true,
           "content": {
@@ -48,10 +53,15 @@
         },
         "responses": {
           "201": {
-            "description": "Created task",
+            "description": "Created (shape depends on recurrence — use oneOf)",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Task" }
+                "schema": {
+                  "oneOf": [
+                    { "$ref": "#/components/schemas/Task" },
+                    { "$ref": "#/components/schemas/CreateRecurringTasksResponse" }
+                  ]
+                }
               }
             }
           },
@@ -131,6 +141,60 @@
           "404": { "$ref": "#/components/responses/NotFound" }
         }
       }
+    },
+    "/api/v1/recurrence-rules": {
+      "get": {
+        "tags": ["Recurrence"],
+        "summary": "List recurrence rules",
+        "responses": {
+          "200": {
+            "description": "Rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/RecurrenceRule" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/recurrence-rules/{id}/materialize": {
+      "post": {
+        "tags": ["Recurrence"],
+        "summary": "Materialize missing task occurrences until a date",
+        "description": "Creates task rows for dates from the rule anchor through `until` (UTC end of day) that are not already present for this rule.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "integer", "format": "int64", "minimum": 1 }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/MaterializeRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Newly created tasks",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MaterializeResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
     }
   },
   "components": {
@@ -153,22 +217,65 @@
       }
     },
     "schemas": {
+      "RecurrenceInput": {
+        "type": "object",
+        "required": ["kind"],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["daily", "monthly", "specific_dates", "day_parity"],
+            "description": "Recurrence strategy"
+          },
+          "every_n_days": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "For `daily`: interval in days (default 1 if omitted)"
+          },
+          "day_of_month": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30,
+            "description": "For `monthly`: calendar day (months without that day are skipped)"
+          },
+          "dates": {
+            "type": "array",
+            "items": { "type": "string", "format": "date" },
+            "description": "For `specific_dates`: ISO dates YYYY-MM-DD"
+          },
+          "parity": {
+            "type": "string",
+            "enum": ["even", "odd"],
+            "description": "For `day_parity`: even or odd day-of-month (UTC)"
+          }
+        }
+      },
       "CreateTaskRequest": {
         "type": "object",
         "required": ["title"],
         "properties": {
-          "title": {
-            "type": "string",
-            "example": "Prepare release"
-          },
-          "description": {
-            "type": "string",
-            "example": "Collect release notes and check migrations"
-          },
+          "title": { "type": "string", "example": "Daily patient calls" },
+          "description": { "type": "string", "example": "Call discharged patients" },
           "status": {
             "type": "string",
             "enum": ["new", "in_progress", "done"],
             "example": "new"
+          },
+          "scheduled_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Anchor instant (UTC). Defaults to server time if omitted."
+          },
+          "recurrence": { "$ref": "#/components/schemas/RecurrenceInput" }
+        }
+      },
+      "CreateRecurringTasksResponse": {
+        "type": "object",
+        "required": ["recurrence_rule_id", "tasks"],
+        "properties": {
+          "recurrence_rule_id": { "type": "integer", "format": "int64" },
+          "tasks": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Task" }
           }
         }
       },
@@ -176,14 +283,8 @@
         "type": "object",
         "required": ["title", "status"],
         "properties": {
-          "title": {
-            "type": "string",
-            "example": "Prepare release"
-          },
-          "description": {
-            "type": "string",
-            "example": "Collect release notes and check migrations"
-          },
+          "title": { "type": "string", "example": "Prepare release" },
+          "description": { "type": "string", "example": "Collect release notes and check migrations" },
           "status": {
             "type": "string",
             "enum": ["new", "in_progress", "done"],
@@ -196,24 +297,51 @@
         "properties": {
           "id": { "type": "integer", "format": "int64", "example": 1 },
           "title": { "type": "string", "example": "Prepare release" },
-          "description": {
-            "type": "string",
-            "example": "Collect release notes and check migrations"
-          },
+          "description": { "type": "string", "example": "Collect release notes and check migrations" },
           "status": {
             "type": "string",
             "enum": ["new", "in_progress", "done"],
             "example": "new"
           },
-          "created_at": {
+          "scheduled_at": { "type": "string", "format": "date-time", "nullable": true },
+          "recurrence_rule_id": { "type": "integer", "format": "int64", "nullable": true },
+          "created_at": { "type": "string", "format": "date-time", "example": "2026-03-24T00:00:00Z" },
+          "updated_at": { "type": "string", "format": "date-time", "example": "2026-03-24T00:00:00Z" }
+        }
+      },
+      "RecurrenceRule": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer", "format": "int64" },
+          "title": { "type": "string" },
+          "description": { "type": "string" },
+          "default_status": { "type": "string", "enum": ["new", "in_progress", "done"] },
+          "kind": { "type": "string" },
+          "config": { "type": "object", "additionalProperties": true },
+          "anchor_at": { "type": "string", "format": "date-time" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "MaterializeRequest": {
+        "type": "object",
+        "required": ["until"],
+        "properties": {
+          "until": {
             "type": "string",
-            "format": "date-time",
-            "example": "2026-03-24T00:00:00Z"
-          },
-          "updated_at": {
-            "type": "string",
-            "format": "date-time",
-            "example": "2026-03-24T00:00:00Z"
+            "format": "date",
+            "example": "2026-12-31",
+            "description": "UTC calendar date; occurrences through end of this day may be created"
+          }
+        }
+      },
+      "MaterializeResponse": {
+        "type": "object",
+        "properties": {
+          "created": { "type": "integer", "description": "Number of new task rows" },
+          "tasks": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Task" }
           }
         }
       },

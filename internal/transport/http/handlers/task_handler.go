@@ -5,9 +5,11 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gorilla/mux"
 
+	recurrencedomain "example.com/taskservice/internal/domain/recurrence"
 	taskdomain "example.com/taskservice/internal/domain/task"
 	taskusecase "example.com/taskservice/internal/usecase/task"
 )
@@ -20,24 +22,55 @@ func NewTaskHandler(usecase taskusecase.Usecase) *TaskHandler {
 	return &TaskHandler{usecase: usecase}
 }
 
+type createTaskRequest struct {
+	Title        string                       `json:"title"`
+	Description  string                       `json:"description"`
+	Status       taskdomain.Status            `json:"status"`
+	ScheduledAt  *time.Time                   `json:"scheduled_at"`
+	Recurrence   *taskusecase.RecurrenceInput `json:"recurrence"`
+}
+
 func (h *TaskHandler) Create(w http.ResponseWriter, r *http.Request) {
-	var req taskMutationDTO
+	var req createTaskRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
 
-	created, err := h.usecase.Create(r.Context(), taskusecase.CreateInput{
+	scheduledAt := req.ScheduledAt
+	if scheduledAt != nil {
+		u := scheduledAt.UTC()
+		scheduledAt = &u
+	}
+
+	result, err := h.usecase.Create(r.Context(), taskusecase.CreateInput{
 		Title:       req.Title,
 		Description: req.Description,
 		Status:      req.Status,
+		ScheduledAt: scheduledAt,
+		Recurrence:  req.Recurrence,
 	})
 	if err != nil {
 		writeUsecaseError(w, err)
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, newTaskDTO(created))
+	if result.Recurring != nil {
+		out := struct {
+			RecurrenceRuleID int64     `json:"recurrence_rule_id"`
+			Tasks            []taskDTO `json:"tasks"`
+		}{
+			RecurrenceRuleID: result.Recurring.RuleID,
+			Tasks:            make([]taskDTO, 0, len(result.Recurring.Tasks)),
+		}
+		for i := range result.Recurring.Tasks {
+			out.Tasks = append(out.Tasks, newTaskDTO(&result.Recurring.Tasks[i]))
+		}
+		writeJSON(w, http.StatusCreated, out)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, newTaskDTO(result.Single))
 }
 
 func (h *TaskHandler) GetByID(w http.ResponseWriter, r *http.Request) {
@@ -143,9 +176,9 @@ func decodeJSON(r *http.Request, dst any) error {
 
 func writeUsecaseError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, taskdomain.ErrNotFound):
+	case errors.Is(err, taskdomain.ErrNotFound), errors.Is(err, recurrencedomain.ErrNotFound):
 		writeError(w, http.StatusNotFound, err)
-	case errors.Is(err, taskusecase.ErrInvalidInput):
+	case errors.Is(err, taskusecase.ErrInvalidInput), errors.Is(err, recurrencedomain.ErrInvalidRecurrence):
 		writeError(w, http.StatusBadRequest, err)
 	default:
 		writeError(w, http.StatusInternalServerError, err)
